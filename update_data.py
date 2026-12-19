@@ -105,10 +105,10 @@ try:
     et = ZoneInfo('America/New_York')
     now = datetime.combine(asof, datetime.min.time(), et).replace(hour=16)
     pat = re.compile(r'^([A-Z]+)(\d{6})([CP])(\d{8})$')
-    K, T, IV, OI, SIGN = [], [], [], [], []
+    K, T, IV, OI, SIGN, DL = [], [], [], [], [], []
     for o in raw['options']:
         m = pat.match(o.get('option', ''))
-        oi, iv = float(o.get('open_interest') or 0), float(o.get('iv') or 0)
+        oi, iv, dl = float(o.get('open_interest') or 0), float(o.get('iv') or 0), float(o.get('delta') or 0)
         if not m or oi <= 0:
             continue
         exp = datetime.strptime(m.group(2), '%y%m%d').replace(hour=16, tzinfo=et)
@@ -116,10 +116,10 @@ try:
         if t <= 0:
             continue  # 当日已到期合约不计入
         sign = 1.0 if m.group(3) == 'C' else -1.0
-        K.append(int(m.group(4)) / 1000); T.append(t); IV.append(iv); OI.append(oi); SIGN.append(sign)
+        K.append(int(m.group(4)) / 1000); T.append(t); IV.append(iv); OI.append(oi); SIGN.append(sign); DL.append(dl)
     if len(K) < 1000:
         raise ValueError(f'too few contracts with OI: {len(K)}')
-    K, T, IV, OI, SIGN = map(np.array, (K, T, IV, OI, SIGN))
+    K, T, IV, OI, SIGN, DL = map(np.array, (K, T, IV, OI, SIGN, DL))
     # 假设：做市商持有看涨多头、看跌空头；单位 = 每 1% 指数变动的美元 Gamma 敞口。
     # Cboe 返回的 gamma 只保留 4 位小数，远月合约误差很大，因此用各合约 IV 以 Black-Scholes（r=q=0）重算。
     v = (IV > 0) & np.isfinite(IV)
@@ -140,6 +140,19 @@ try:
     hist = {r['date']: r for r in series.get('dealer_gamma', {}).get('history', [])}
     hist[asof.isoformat()] = {'date': asof.isoformat(), 'value': round(total, 3), 'spot': round(S, 2),
                               'flip': flip, 'contracts': int(v.sum())}
+    # 净 Delta 敞口（DEX，市场持仓口径，不按做市商翻转符号）：Delta × OI × 100 × SPX，单位十亿美元
+    # full = 全链（不含当日到期）；replica = 复现 Obelion 范围（≤180 天到期、行权价在现价 ±20% 内），用于每日交叉校验
+    dex_v = DL * OI * 100 * S / 1e9
+    call_m, put_m = SIGN > 0, SIGN < 0
+    days_left = np.rint(T * 365)
+    rep = (days_left <= 180) & (np.abs(K / S - 1) <= 0.20)
+    dh = {r['date']: r for r in series.get('dex_cboe', {}).get('history', [])}
+    dh[asof.isoformat()] = {'date': asof.isoformat(), 'value': round(float(dex_v.sum()), 2),
+                            'call': round(float(dex_v[call_m].sum()), 2), 'put': round(float(dex_v[put_m].sum()), 2),
+                            'replica': round(float(dex_v[rep].sum()), 2), 'replica_call': round(float(dex_v[rep & call_m].sum()), 2),
+                            'replica_put': round(float(dex_v[rep & put_m].sum()), 2), 'spot': round(S, 2)}
+    series['dex_cboe'] = {'source': CHAIN, 'unit': '十亿美元（自算全链，Delta×OI×100×SPX，不翻转符号）',
+                          'history': [dh[d] for d in sorted(dh)][-260:]}
     series['dealer_gamma'] = {'source': CHAIN, 'unit': '十亿美元 / 1% 变动（自算：BS 重算，看涨多头、看跌空头假设）',
                               'history': [hist[d] for d in sorted(hist)][-260:]}
     ok += 1
@@ -196,7 +209,37 @@ try:
 except Exception as e:
     errors.append(f'Cboe Put/Call 更新失败，若有旧值则保留并展示其原日期：{e}')
 
-TOTAL = 9
+# --- Obelion SPX 净 Delta 敞口（公开网页，≤180 天到期、行权价 ±20%）---
+OBELION = 'https://obelion.net/options/SPX/delta-exposure'
+try:
+    import html as _html
+    import re as _re
+    page = get(OBELION, {'User-Agent': BROWSER['User-Agent']}).decode('utf-8', 'replace')
+    m = _re.search(r'name="description" content="([^"]*)"', page)
+    desc = _html.unescape(m.group(1)) if m else ''
+    def _num(t):
+        neg = t.startswith('-'); v = float(t.lstrip('-$').replace(',', '').rstrip('B'))
+        return -v if neg else v
+    nm = _re.search(r'is (-?\$[\d,\.]+)B across all listed expirations: (-?\$[\d,\.]+)B from calls and (-?\$[\d,\.]+)B from puts', desc)
+    txt = _re.sub(r'\s+', ' ', _re.sub(r'<[^>]+>', ' ', page))
+    um = _re.search(r'\$([\d,]+\.\d+) · Updated ([A-Z][a-z]{2}) (\d{1,2}), (\d{1,2}:\d{2} [AP]M) ET', txt)
+    if not nm or not um:
+        raise ValueError('page format changed')
+    ny = datetime.now(ZoneInfo('America/New_York'))
+    mon = datetime.strptime(um.group(2), '%b').month
+    yr = ny.year - (1 if mon > ny.month else 0)
+    od = datetime(yr, mon, int(um.group(3))).date().isoformat()
+    oh = {r['date']: r for r in series.get('dex_obelion', {}).get('history', [])}
+    oh[od] = {'date': od, 'value': _num(nm.group(1)),
+              'call': _num(nm.group(2)), 'put': _num(nm.group(3)), 'spot': float(um.group(1).replace(',', '')),
+              'updated': f"{um.group(2)} {um.group(3)}, {um.group(4)} ET"}
+    series['dex_obelion'] = {'source': OBELION, 'unit': '十亿美元（Obelion：≤180 天到期、行权价 ±20%，不翻转符号）',
+                             'history': [oh[d] for d in sorted(oh)][-260:]}
+    ok += 1
+except Exception as e:
+    errors.append(f'Obelion 净 Delta 更新失败，若有旧值则保留并展示其原日期：{e}')
+
+TOTAL = 10
 
 # --- 每日摘要（文字说明，规则生成，只描述走势与历史位置，不给交易建议）---
 def _hist(k):
@@ -275,6 +318,30 @@ try:
         summary.append({'topic': 'Dealer Gamma', 'date': r['date'], 'text': t + '。'})
 except Exception as e:
     summary.append({'topic': 'Dealer Gamma', 'date': None, 'text': f'Dealer Gamma 摘要生成失败：{e}'})
+
+try:
+    ob_h, cb_h = _hist('dex_obelion'), _hist('dex_cboe')
+    if ob_h or cb_h:
+        t = '净 Delta 敞口：'
+        if ob_h:
+            r = ob_h[-1]
+            t += f"Obelion（{r['date']}）{r['value']:+.2f}B（看涨 {r['call']:+.2f}B / 看跌 {r['put']:+.2f}B）"
+            if len(ob_h) >= 2:
+                t += f"，较上一存档日 {r['value'] - ob_h[-2]['value']:+.2f}B"
+        if cb_h:
+            c = cb_h[-1]
+            t += f"；自算全链（{c['date']}）{c['value']:+.2f}B"
+            if len(cb_h) >= 2:
+                t += f"，较上一存档日 {c['value'] - cb_h[-2]['value']:+.2f}B"
+            o = next((x for x in ob_h if x['date'] == c['date']), None)
+            if o:
+                diff = c['replica'] - o['value']
+                t += (f"；按 Obelion 范围复现 {c['replica']:+.2f}B，与 Obelion 相差 {diff:+.2f}B"
+                      + ('，口径一致' if abs(diff) <= 1 else '，出现偏差，需核查'))
+        t += f"。两口径均自 2026-12-18 起逐日存档（Obelion {len(ob_h)} 天、自算 {len(cb_h)} 天），暂不计入压力分数；月度/季度到期日前后数值会因合约到期大幅跳变。"
+        summary.append({'topic': '净 Delta', 'date': (ob_h or cb_h)[-1]['date'], 'text': t})
+except Exception as e:
+    summary.append({'topic': '净 Delta', 'date': None, 'text': f'净 Delta 摘要生成失败：{e}'})
 
 # --- 压力分数：GEX 门槛按 Squeezemetrics 近一年（252 个交易日）滚动分位重设 ---
 # 原版：gexScore = clamp((20 - GEX) / 140 * 12, 0, 12)，即 +20B 得 0 分、-120B 得满分；

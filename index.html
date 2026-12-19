@@ -7,12 +7,12 @@
 <div class="box"><h2>压力分数（已接入分项）</h2><div id="stress"></div><p class="muted">GEX 分项门槛由 Squeezemetrics 近一年（252 个交易日）GEX 滚动分位每日重算：P50 起计分、P1 满分；原版阶段门槛 -50B / -30B / +25B 分别对应 P10 / P20 / P60。其余分项沿用原版公式。Dealer Agg Gamma（10 分）采用同样分位方法（P50 起计分、P1 满分；原 -4.5B / -8.6B / +1.5B 对应 P10 / P1 / P60），基于自算 Dealer Gamma 逐日存档，满 60 个交易日后自动计入。Net Delta Flow（8 分）、VIXEQ/VIX 离散度（15 分）未接入，因此只显示已接入分项的得分与满分，不折算为 0–100，也不判定风险阶段。</p></div>
 <div class="box"><h2>做市商 Gamma</h2><div id="gamma"></div><p class="muted">Dealer Gamma 由 Cboe SPX 延迟期权链自算：按各合约隐含波动率用 Black-Scholes 重算 Gamma，假设做市商持有看涨多头、看跌空头，单位为指数每变动 1% 的美元 Gamma 敞口；不含当日到期合约，未平仓量通常为前一交易日。Squeezemetrics GEX 为其自有口径，两者数值不可直接比较。期权链没有历史，Dealer Gamma 序列自 2026-12-18 起逐日存档。</p></div>
 <div class="box"><h2>期限结构（同日配对）</h2><div id="ratios"></div><p class="muted">VIX9D/VIX 与 VIX/VIX3M 仅使用双方共同的最近日期。走势图为最近 60 个可用观测值。</p></div>
-<div class="box"><h2>尚未接入的专有/额外数据</h2><p>VIXEQ、DSPX、Net Delta Flow 未接入。不以代理指标冒充，也不重算原版压力分数与风险阶段。</p></div>
+<div class="box"><h2>尚未接入的专有/额外数据</h2><p>VIXEQ、DSPX 未接入。净 Delta 敞口（Obelion 网页与 Cboe 期权链自算两个口径）自 2026-12-18 起逐日存档，暂不计入压力分数。不以代理指标冒充，也不重算原版压力分数与风险阶段。</p></div>
 <div class="box"><details id="lg"><summary>原版历史情景模拟（手动展开；不是今日市场状态）</summary><div class="warn">下方预设行情、压力分数、风险阶段与清单均来自原版历史模拟，与上方每日行情无关。</div><iframe id="legacy" sandbox="allow-scripts" title="原版历史情景模拟"></iframe></details></div>
-<p class="muted">来源：Cboe 官方历史日终 CSV 与 SPX 延迟期权链；Cboe 每日期权统计（Put/Call，成交量口径）；Squeezemetrics DIX/GEX 日终 CSV；NVDA 来自 Yahoo Finance / yfinance。以各指标行情日期为准。数据源可能延迟、失败或变更；阈值未经本项目回测验证。</p></main>
+<p class="muted">来源：Cboe 官方历史日终 CSV 与 SPX 延迟期权链；Obelion SPX 净 Delta 公开页面；Cboe 每日期权统计（Put/Call，成交量口径）；Squeezemetrics DIX/GEX 日终 CSV；NVDA 来自 Yahoo Finance / yfinance。以各指标行情日期为准。数据源可能延迟、失败或变更；阈值未经本项目回测验证。</p></main>
 <script>
 const $=id=>document.getElementById(id);let busy=false;
-const labels={vix:'VIX',vvix:'VVIX',skew:'CBOE SKEW',vix9d:'VIX9D',vix3m:'VIX3M',nvda:'NVDA（美元）',sqz_gex:'SPX GEX · Squeezemetrics（十亿美元）',dix:'DIX 暗池指数（%）',dealer_gamma:'Dealer Gamma · 自算（十亿美元/1%）',pc_equity:'股票 Put/Call（Cboe）',pc_total:'总体 Put/Call（Cboe）',pc_index:'指数 Put/Call（Cboe）'};
+const labels={vix:'VIX',vvix:'VVIX',skew:'CBOE SKEW',vix9d:'VIX9D',vix3m:'VIX3M',nvda:'NVDA（美元）',sqz_gex:'SPX GEX · Squeezemetrics（十亿美元）',dix:'DIX 暗池指数（%）',dealer_gamma:'Dealer Gamma · 自算（十亿美元/1%）',pc_equity:'股票 Put/Call（Cboe）',pc_total:'总体 Put/Call（Cboe）',pc_index:'指数 Put/Call（Cboe）',dex_obelion:'净 Delta · Obelion（十亿美元）',dex_cboe:'净 Delta · 自算全链（十亿美元）'};
 function el(t,x,c){const e=document.createElement(t);e.textContent=x;if(c)e.className=c;return e}
 function draw(d){$('summary').replaceChildren(...((d.summary&&d.summary.length)?d.summary.map(x=>el('p',x.text)):[el('p','暂无摘要')]));$('cards').replaceChildren();$('errors').textContent=(d.errors||[]).join('；');$('stamp').textContent=d.generated_at?'任务生成时间：'+d.generated_at:'尚未生成行情快照';
 for(const [k,name] of Object.entries(labels)){const c=el('div','','card'),r=d.series[k],a=(r&&r.history||[]).filter(x=>Number.isFinite(x.value));c.append(el('div',name),el('div',a.length?a[a.length-1].value.toFixed(2):'无数据','value'));
