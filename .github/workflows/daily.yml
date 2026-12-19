@@ -24,9 +24,17 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt
       - run: python update_data.py
+      - run: node verify.cjs
+      - name: Archive verified history independently of Pages
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-history-${{ github.run_id }}-${{ github.run_attempt }}
+          path: data.json
+          retention-days: 90
+          if-no-files-found: error
       - run: |
           mkdir -p public
-          cp index.html data.json public/
+          cp index.html data.json daily.js dashboard.css chart.umd.js chart-license.md tailwind-license.txt public/
           if [ -f legacy.html ]; then cp legacy.html public/; fi
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

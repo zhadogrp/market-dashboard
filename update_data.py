@@ -28,10 +28,9 @@ if not old.get('series'):
         old = json.loads(get(SITE_DATA + '?t=' + str(int(time.time()))).decode('utf-8'))
         print('Loaded previous snapshot from site:', old.get('generated_at'))
     except Exception as e:
-        # 404 = 站点尚未部署过，可从零开始；其他错误直接失败，避免用空存档覆盖线上的 Dealer Gamma 历史
-        if '404' not in str(e):
-            raise SystemExit(f'Cannot load previous snapshot, abort to protect archive: {e}')
-        print('No previous snapshot:', e)
+        raise SystemExit(f'Cannot load previous snapshot, restore archive before publishing: {e}')
+if not all(old.get('series', {}).get(k, {}).get('history') for k in ('dealer_gamma','dex_cboe')):
+    raise SystemExit('Previous archive incomplete; restore verified snapshot before publishing')
 series = dict(old.get('series', {}))
 errors = []
 ok = 0
@@ -86,6 +85,9 @@ for key, ysym in [('vixeq', '^VIXEQ'), ('dspx', '^DSPX')]:
         series[key]['check'] = {'source': f'https://finance.yahoo.com/quote/{ysym}/history/', 'dates': common,
                                 'yahoo_last': yv[common[-1]], 'max_abs_diff_pct': worst, 'consistent': worst <= 0.5,
                                 'cboe_last_date': max(cb), 'yahoo_last_date': max(yv)}
+        series[key]['check']['current'] = max(cb) == max(yv) == common[-1]
+        if max(cb) != max(yv):
+            errors.append(f'{ysym} 最新日期不一致：Cboe {max(cb)} / Yahoo {max(yv)}，仅核验至 {common[-1]}')
         if worst > 0.5:
             errors.append(f'{ysym} 与 Cboe 核验不一致：最大偏差 {worst:.2f}%（{diffs}）')
     except Exception as e:
@@ -376,13 +378,13 @@ try:
              f"近 5 日均值 {a5:.3f}，较前 5 日 {a5p:.3f} {'回升' if a5 > a5p + 0.03 else '回落' if a5 < a5p - 0.03 else '基本持平'}）。"
              "比值越低表示个股波动相对指数越小、隐含相关性越高，按原版规则压力越大"
              + ('；已低于原版 2.0 的高相关警戒线' if x < 2.0 else '') + '。')
-        if dsh:
+        if len(dsh) >= 2:
             dv = [r['value'] for r in dsh]
             t += f"DSPX（{dsh[-1]['date']}）{dv[-1]:.2f}，日变动 {dv[-1] - dv[-2]:+.2f}，近一年 {_pct(dv[-252:], dv[-1])} 分位（只展示，不计分）。"
         chk = [f"{n} {'一致' if c.get('consistent') else '偏差 %.2f%%，需核查' % c['max_abs_diff_pct'] if 'max_abs_diff_pct' in c else '核验失败'}"
                for n, c in [('VIXEQ', series.get('vixeq', {}).get('check')), ('DSPX', series.get('dspx', {}).get('check'))] if c]
         if chk:
-            t += 'Yahoo 核验（最近 5 个共同交易日）：' + '，'.join(chk) + '。'
+            t += 'Yahoo 核验（最多 5 个共同交易日，不含未匹配日期）：' + '，'.join(chk) + '。'
         summary.append({'topic': '离散度', 'date': d0, 'text': t})
 except Exception as e:
     summary.append({'topic': '离散度', 'date': None, 'text': f'离散度摘要生成失败：{e}'})
@@ -401,8 +403,25 @@ def _q(vals, p):
 
 
 stress = None
+required = 'vix vvix vix3m vix9d skew vixeq dspx nvda pc_equity pc_total pc_index sqz_gex dealer_gamma'.split()
+def dates(k):
+    return {r['date'] for r in _hist(k) if math.isfinite(r['value'])}
+
+day_sets = {k: dates(k) for k in required}
+day_sets['net_delta'] = dates('dex_obelion') | {
+    r['date'] for r in _hist('dex_cboe') if isinstance(r.get('replica'), (float, int)) and math.isfinite(r['replica'])}
+asof = max(set.intersection(*day_sets.values()), default=None)
+latest = {k: max(days, default=None) for k, days in day_sets.items()}
+if any(day != asof for day in latest.values()):
+    errors.append(f'各源日期不同，模型仅使用共同交易日：{asof or "暂无"}。各源最新值见历史明细。')
+
+def model_hist(k):
+    return [r for r in _hist(k) if r['date'] <= asof]
+
 try:
-    g = _hist('sqz_gex')
+    if not asof:
+        raise ValueError('没有共同交易日，暂停评分')
+    g = model_hist('sqz_gex')
     win = [x['value'] for x in g[-252:]]
     if len(win) < 200:
         raise ValueError(f'GEX history too short: {len(win)}')
@@ -416,11 +435,11 @@ try:
                     'rule': f"≥ P50 {cal['p50']:+.2f}B 得 0 分，≤ P1 {cal['p1']:+.2f}B 得满分 12 分"}
 
     def last(k):
-        h = _hist(k); return (h[-1]['value'], h[-1]['date']) if h else (None, None)
+        h = model_hist(k); return (h[-1]['value'], h[-1]['date']) if h else (None, None)
 
     def paired(a, b):
-        hb = {r['date']: r['value'] for r in _hist(b)}
-        r = next((x for x in reversed(_hist(a)) if hb.get(x['date'])), None)
+        hb = {r['date']: r['value'] for r in model_hist(b)}
+        r = next((x for x in reversed(model_hist(a)) if hb.get(x['date'])), None)
         return (r['value'] / hb[r['date']], r['date']) if r else (None, None)
 
     # 其余已接入分项沿用原版公式与门槛（单位一致）
@@ -438,7 +457,7 @@ try:
             parts[k] = {'label': lab, 'max': mx, 'date': d, 'input': round(x, 4), 'score': _clamp(f(x), 0, mx), 'rule': '原版公式'}
     # Dealer Agg Gamma：同样的分位方法，基于自算 Dealer Gamma 的逐日存档（最多 252 日滚动）
     DG_MIN = 60
-    dg = _hist('dealer_gamma')
+    dg = model_hist('dealer_gamma')
     dwin = [x['value'] for x in dg[-252:]]
     missing = {'Dealer Agg Gamma': 10, 'Net Delta Flow': 8}
     if 'vixeq_vix' not in parts:
@@ -462,8 +481,8 @@ try:
     # 门槛：存档 P50 为 0 分点、P1 为满分点；原版修复条件 netDelta ≥ 0 对应 P40；存档满 60 个交易日后启用，最长 252 日滚动。
     ND_MIN = 60
     nd_map = {r['date']: {'date': r['date'], 'value': r['replica'], 'src': '自算复现'}
-              for r in _hist('dex_cboe') if isinstance(r.get('replica'), (int, float))}
-    nd_map.update({r['date']: {'date': r['date'], 'value': r['value'], 'src': 'Obelion'} for r in _hist('dex_obelion')})
+              for r in model_hist('dex_cboe') if isinstance(r.get('replica'), (int, float))}
+    nd_map.update({r['date']: {'date': r['date'], 'value': r['value'], 'src': 'Obelion'} for r in model_hist('dex_obelion')})
     nd = [nd_map[d] for d in sorted(nd_map)]
     nwin = [x['value'] for x in nd[-252:]]
     nd_cal = {'window': len(nwin), 'min_required': ND_MIN, 'from': nd[-252:][0]['date'] if nd else None,
@@ -484,7 +503,8 @@ try:
         v['score'] = round(v['score'], 2)
     got = round(sum(v['score'] for v in parts.values()), 1)
     cap = sum(v['max'] for v in parts.values())
-    stress = {'partial_score': got, 'available_max': cap,
+    assert all(v['date'] == asof for v in parts.values()), '日期未对齐'
+    stress = {'date': asof, 'partial_score': got, 'available_max': cap,
               'missing': missing, 'dealer_gamma_calibration': dg_cal,
               'net_delta_calibration': nd_cal,
               'net_delta_phase_thresholds': ({'修复（原 ≥ 0）': nd_cal['p40']} if 'p50' in nd_cal else None),
@@ -493,11 +513,14 @@ try:
               'gex_phase_thresholds': {'恶化（原 -50B）': cal['p10'], '修复（原 -30B）': cal['p20'], '修复（原 +25B）': cal['p60']},
               'gex_percentile_now': _pct(win, gex_now)}
     summary.append({'topic': '压力分数', 'date': g[-1]['date'],
-                    'text': f"压力分数（已接入分项）：{got:.1f} / {cap} 分。GEX 分项 {parts['gex']['score']:.1f} / 12（{gex_now:+.2f}B，近一年 {stress['gex_percentile_now']:.0f} 分位；门槛按近一年分位重设：P50 {cal['p50']:+.2f}B 起计分，P1 {cal['p1']:+.2f}B 满分）。" + (f"Dealer Gamma 分项 {parts['dealer_gamma']['score']:.1f} / 10（{dg[-1]['value']:+.2f}B，存档内 {dg_cal['percentile_now']} 分位）。" if 'dealer_gamma' in parts else f"Dealer Gamma 分项按同样分位方法计分，存档 {len(dwin)} / {DG_MIN} 个交易日，满额前不计分。") + (f"Net Delta 分项 {parts['net_delta']['score']:.1f} / 8（{nd[-1]['value']:+.1f}B，{nd[-1]['src']}，存档内 {nd_cal['percentile_now']} 分位）。" if 'net_delta' in parts else f"Net Delta 分项按同样分位方法计分，存档 {len(nwin)} / {ND_MIN} 个交易日，满额前不计分。") + (f"离散度分项 {parts['vixeq_vix']['score']:.1f} / 15（VIXEQ/VIX {parts['vixeq_vix']['input']:.3f}，原版公式）。" if 'vixeq_vix' in parts else '') + ("未接入：" + '、'.join(f'{k} {v} 分' for k, v in missing.items()) + "，不折算为百分制。" if missing else "全部分项已接入。")})
+                    'text': f"压力分数（{asof}）：{got:.1f} / {cap} 分。GEX 分项 {parts['gex']['score']:.1f} / 12（{gex_now:+.2f}B，近一年 {stress['gex_percentile_now']:.0f} 分位；门槛按近一年分位重设：P50 {cal['p50']:+.2f}B 起计分，P1 {cal['p1']:+.2f}B 满分）。" + (f"Dealer Gamma 分项 {parts['dealer_gamma']['score']:.1f} / 10（{dg[-1]['value']:+.2f}B，存档内 {dg_cal['percentile_now']} 分位）。" if 'dealer_gamma' in parts else f"Dealer Gamma 分项按同样分位方法计分，存档 {len(dwin)} / {DG_MIN} 个交易日，达到门槛后计分。") + (f"Net Delta 分项 {parts['net_delta']['score']:.1f} / 8（{nd[-1]['value']:+.1f}B，{nd[-1]['src']}，存档内 {nd_cal['percentile_now']} 分位）。" if 'net_delta' in parts else f"Net Delta 分项按同样分位方法计分，存档 {len(nwin)} / {ND_MIN} 个交易日，达到门槛后计分。") + (f"离散度分项 {parts['vixeq_vix']['score']:.1f} / 15（VIXEQ/VIX {parts['vixeq_vix']['input']:.3f}，原版公式）。" if 'vixeq_vix' in parts else '') + ("待计分：" + '、'.join(f'{k} {v} 分' for k, v in missing.items()) + "，不折算为百分制。" if missing else "全部分项已接入。")})
 except Exception as e:
     errors.append(f'压力分数计算失败：{e}')
 
 data = {'generated_at': datetime.now(timezone.utc).isoformat(), 'series': series, 'summary': summary, 'stress': stress, 'errors': errors, 'successful_sources': ok}
+data.update(model_date=asof, latest_dates=latest)
+if not stress:
+    raise SystemExit(f'保留上次发布，模型数据不完整：{errors}')
 (ROOT / 'data.json').write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
 for x in summary:
     print(x['text'])
