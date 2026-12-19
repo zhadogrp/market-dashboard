@@ -28,6 +28,9 @@ if not old.get('series'):
         old = json.loads(get(SITE_DATA + '?t=' + str(int(time.time()))).decode('utf-8'))
         print('Loaded previous snapshot from site:', old.get('generated_at'))
     except Exception as e:
+        # 404 = 站点尚未部署过，可从零开始；其他错误直接失败，避免用空存档覆盖线上的 Dealer Gamma 历史
+        if '404' not in str(e):
+            raise SystemExit(f'Cannot load previous snapshot, abort to protect archive: {e}')
         print('No previous snapshot:', e)
 series = dict(old.get('series', {}))
 errors = []
@@ -320,17 +323,34 @@ try:
     for k, lab, mx, f, (x, d) in orig:
         if x is not None:
             parts[k] = {'label': lab, 'max': mx, 'date': d, 'input': round(x, 4), 'score': _clamp(f(x), 0, mx), 'rule': '原版公式'}
+    # Dealer Agg Gamma：同样的分位方法，基于自算 Dealer Gamma 的逐日存档（最多 252 日滚动）
+    DG_MIN = 60
+    dg = _hist('dealer_gamma')
+    dwin = [x['value'] for x in dg[-252:]]
+    missing = {'Dealer Agg Gamma': 10, 'Net Delta Flow': 8, 'VIXEQ/VIX 离散度': 15}
+    dg_cal = {'window': len(dwin), 'min_required': DG_MIN, 'from': dg[-252:][0]['date'] if dg else None, 'to': dg[-1]['date'] if dg else None}
+    if len(dwin) >= DG_MIN:
+        dg_cal.update({f'p{p}': round(_q(dwin, p), 3) for p in (1, 10, 20, 50, 60)})
+        dspan = dg_cal['p50'] - dg_cal['p1']
+        if dspan <= 0:
+            raise ValueError('dealer gamma percentile span is zero')
+        parts['dealer_gamma'] = {'label': 'Dealer Agg Gamma（自算，分位门槛）', 'max': 10, 'date': dg[-1]['date'], 'input': dg[-1]['value'],
+                                 'score': _clamp((dg_cal['p50'] - dg[-1]['value']) / dspan * 10, 0, 10),
+                                 'rule': f"≥ P50 {dg_cal['p50']:+.2f}B 得 0 分，≤ P1 {dg_cal['p1']:+.2f}B 得满分 10 分"}
+        missing.pop('Dealer Agg Gamma')
+        dg_cal['percentile_now'] = _pct(dwin, dg[-1]['value'])
     for v in parts.values():
         v['score'] = round(v['score'], 2)
     got = round(sum(v['score'] for v in parts.values()), 1)
     cap = sum(v['max'] for v in parts.values())
     stress = {'partial_score': got, 'available_max': cap,
-              'missing': {'Dealer Agg Gamma': 10, 'Net Delta Flow': 8, 'VIXEQ/VIX 离散度': 15},
+              'missing': missing, 'dealer_gamma_calibration': dg_cal,
+              'dealer_gamma_phase_thresholds': ({'恶化（原 -4.5B）': dg_cal['p10'], '宏观防御（原 -8.6B）': dg_cal['p1'], '修复（原 +1.5B）': dg_cal['p60']} if 'p50' in dg_cal else None),
               'components': parts, 'gex_calibration': cal,
               'gex_phase_thresholds': {'恶化（原 -50B）': cal['p10'], '修复（原 -30B）': cal['p20'], '修复（原 +25B）': cal['p60']},
               'gex_percentile_now': _pct(win, gex_now)}
     summary.append({'topic': '压力分数', 'date': g[-1]['date'],
-                    'text': f"压力分数（已接入分项）：{got:.1f} / {cap} 分。GEX 分项 {parts['gex']['score']:.1f} / 12（{gex_now:+.2f}B，近一年 {stress['gex_percentile_now']:.0f} 分位；门槛按近一年分位重设：P50 {cal['p50']:+.2f}B 起计分，P1 {cal['p1']:+.2f}B 满分）。Dealer Gamma、Net Delta、离散度共 33 分未接入，不折算为百分制。"})
+                    'text': f"压力分数（已接入分项）：{got:.1f} / {cap} 分。GEX 分项 {parts['gex']['score']:.1f} / 12（{gex_now:+.2f}B，近一年 {stress['gex_percentile_now']:.0f} 分位；门槛按近一年分位重设：P50 {cal['p50']:+.2f}B 起计分，P1 {cal['p1']:+.2f}B 满分）。" + (f"Dealer Gamma 分项 {parts['dealer_gamma']['score']:.1f} / 10（{dg[-1]['value']:+.2f}B，存档内 {dg_cal['percentile_now']} 分位）。" if 'dealer_gamma' in parts else f"Dealer Gamma 分项按同样分位方法计分，存档 {len(dwin)} / {DG_MIN} 个交易日，满额前不计分。") + "未接入：" + '、'.join(f'{k} {v} 分' for k, v in missing.items()) + "，不折算为百分制。"})
 except Exception as e:
     errors.append(f'压力分数计算失败：{e}')
 
