@@ -194,8 +194,89 @@ except Exception as e:
     errors.append(f'Cboe Put/Call 更新失败，若有旧值则保留并展示其原日期：{e}')
 
 TOTAL = 9
-data = {'generated_at': datetime.now(timezone.utc).isoformat(), 'series': series, 'errors': errors, 'successful_sources': ok}
+
+# --- 每日摘要（文字说明，规则生成，只描述走势与历史位置，不给交易建议）---
+def _hist(k):
+    return [r for r in series.get(k, {}).get('history', []) if isinstance(r.get('value'), (int, float))]
+
+
+def _pct(vals, x):
+    return 100.0 * sum(v <= x for v in vals) / len(vals) if vals else None
+
+
+def _avg(vals):
+    return sum(vals) / len(vals) if vals else None
+
+
+def _dir(now, ref, tol):
+    if ref is None:
+        return '持平'
+    return '高于' if now > ref + tol else ('低于' if now < ref - tol else '接近')
+
+
+summary = []
+try:
+    pcs = []
+    for k, name in [('pc_equity', '股票'), ('pc_total', '总体'), ('pc_index', '指数')]:
+        h = _hist(k)
+        if len(h) < 21:
+            continue
+        v = [r['value'] for r in h]
+        now, a5, a20 = v[-1], _avg(v[-6:-1]), _avg(v[-21:-1])
+        pc = _pct(v[-252:], now)
+        chg = now - v[-2]
+        pcs.append((k, name, h[-1]['date'], now, chg, a5, a20, pc))
+    if pcs:
+        d0 = pcs[0][2]
+        parts = [f"{n} {x:.2f}（日变动 {c:+.2f}，{_dir(x, a20, 0.02)} 20 日均值 {a20:.2f}，近一年 {p:.0f} 分位）"
+                 for _, n, _, x, c, a5, a20, p in pcs]
+        eq = next((r for r in pcs if r[0] == 'pc_equity'), None)
+        tone = ''
+        if eq:
+            p = eq[7]
+            tone = ('股票期权看跌成交占比处于近一年偏低区间，情绪偏乐观、对冲需求较弱' if p <= 25 else
+                    '股票期权看跌成交占比处于近一年偏高区间，避险需求较强' if p >= 75 else
+                    '股票期权看跌成交占比处于近一年中间区间')
+            h = [r['value'] for r in _hist('pc_equity')]
+            a5 = _avg(h[-5:]); a5p = _avg(h[-10:-5])
+            tone += f"；近 5 日均值 {a5:.2f}，较前 5 日 {a5p:.2f} {'回升' if a5 > a5p + 0.02 else '回落' if a5 < a5p - 0.02 else '基本持平'}"
+        summary.append({'topic': 'Put/Call', 'date': d0, 'text': f"Put/Call（{d0}）：" + '；'.join(parts) + '。' + (tone + '。' if tone else '')})
+except Exception as e:
+    summary.append({'topic': 'Put/Call', 'date': None, 'text': f'Put/Call 摘要生成失败：{e}'})
+try:
+    h = _hist('dealer_gamma')
+    if h:
+        r = h[-1]
+        t = f"Dealer Gamma（{r['date']}，自算）：{r['value']:+.2f} 十亿美元/1%"
+        if len(h) >= 2:
+            t += f"，较上一存档日（{h[-2]['date']}）{r['value'] - h[-2]['value']:+.2f}"
+        if len(h) >= 5:
+            v = [x['value'] for x in h]
+            t += f"，近 5 个存档日 {'走高' if v[-1] > v[-5] else '走低'}（{v[-5]:+.2f} → {v[-1]:+.2f}）"
+        else:
+            t += f"（存档仅 {len(h)} 天，暂不判断走势）"
+        if r.get('flip'):
+            dist = (r['spot'] / r['flip'] - 1) * 100
+            t += (f"；SPX {r['spot']:.2f} {'低于' if dist < 0 else '高于'} Gamma Flip {r['flip']:.1f}（{dist:+.2f}%），"
+                  + ('处在负 Gamma 区，做市商对冲倾向放大波动' if dist < 0 else '处在正 Gamma 区，做市商对冲倾向抑制波动'))
+            fl = [x['flip'] for x in h if x.get('flip')]
+            if len(fl) >= 2:
+                t += f"，翻转点较上一存档日 {fl[-1] - fl[-2]:+.1f} 点"
+        g = _hist('sqz_gex')
+        if len(g) >= 6:
+            gv = [x['value'] for x in g]
+            t += (f"。Squeezemetrics GEX（{g[-1]['date']}）{gv[-1]:+.2f} 十亿美元，5 日前 {gv[-6]:+.2f}，"
+                  f"{'走高' if gv[-1] > gv[-6] else '走低'}，近一年 {_pct(gv[-252:], gv[-1]):.0f} 分位")
+            if (gv[-1] > 0) != (r['value'] > 0):
+                t += '；与自算 Dealer Gamma 符号相反（口径不同），信号存在分歧'
+        summary.append({'topic': 'Dealer Gamma', 'date': r['date'], 'text': t + '。'})
+except Exception as e:
+    summary.append({'topic': 'Dealer Gamma', 'date': None, 'text': f'Dealer Gamma 摘要生成失败：{e}'})
+
+data = {'generated_at': datetime.now(timezone.utc).isoformat(), 'series': series, 'summary': summary, 'errors': errors, 'successful_sources': ok}
 (ROOT / 'data.json').write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
+for x in summary:
+    print(x['text'])
 print(f'Updated {ok}/{TOTAL} sources; {len(errors)} errors')
 if ok == 0:
     raise SystemExit('All sources failed')

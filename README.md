@@ -13,5 +13,8 @@
     python update_data.py
     python -m http.server 8000
 
+## 每日摘要
+页面顶部的“每日摘要”由 update_data.py 按规则生成并写入 data.json 的 summary 字段：Put/Call 给出日变动、相对 20 日均值、近一年分位（≤25 偏低、≥75 偏高）与近 5 日均值变化；Dealer Gamma 给出日变动、5 个存档日走势（存档不足 5 天时不判断）、相对 Gamma Flip 的位置，并附 Squeezemetrics GEX 的 5 日走势、近一年分位及两者符号是否分歧。
+
 ## 数据边界
 Cboe：VIX、VVIX、SKEW、VIX9D、VIX3M 日终 CSV。NVDA：Yahoo Finance 未复权日终收盘。Squeezemetrics：DIX 与 GEX 日终 CSV（其自有口径）。Dealer Gamma：由 Cboe SPX 延迟期权链自算——Cboe 返回的 gamma 只有 4 位小数，远月误差大，因此用各合约 IV 以 Black-Scholes（r=q=0）重算；假设做市商持有看涨多头、看跌空头，单位为每 1% 变动的美元敞口，并在 ±15% 区间扫描求 Gamma Flip。期权链无历史，每次运行先读取线上上一份 data.json 再追加当日记录，形成逐日存档。Put/Call：Cboe 每日期权统计 JSON（股票、总体、指数三种，成交量口径官方公布值）；首次运行回补约一年，之后从最近已存日期前 5 天起重抓，非交易日返回 403 并跳过。Net Delta、VIXEQ、DSPX 未接入。单个来源失败会保留旧值并显示其原日期，全部失败则任务失败。
