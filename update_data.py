@@ -5,23 +5,37 @@ from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
+SITE_DATA = 'https://zhadogrp.github.io/market-dashboard/data.json'
+BROWSER = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36',
+           'Referer': 'https://www.cboe.com/', 'Origin': 'https://www.cboe.com', 'Accept': 'application/json,text/csv,*/*'}
+
+
+def get(url, headers=None, tries=3, timeout=60):
+    for i in range(tries):
+        try:
+            with urlopen(Request(url, headers=headers or {'User-Agent': 'Mozilla/5.0'}), timeout=timeout) as r:
+                return r.read()
+        except Exception:
+            if i == tries - 1:
+                raise
+            time.sleep(3 * (i + 1))
+
+
 old = json.loads((ROOT / 'data.json').read_text(encoding='utf-8')) if (ROOT / 'data.json').exists() else {}
+if not old.get('series'):
+    # 仓库里的 data.json 只是占位；从线上上一次快照继承旧值与 Dealer Gamma 存档
+    try:
+        old = json.loads(get(SITE_DATA + '?t=' + str(int(time.time()))).decode('utf-8'))
+        print('Loaded previous snapshot from site:', old.get('generated_at'))
+    except Exception as e:
+        print('No previous snapshot:', e)
 series = dict(old.get('series', {}))
 errors = []
 ok = 0
 for key, sym in [('vix', 'VIX'), ('vvix', 'VVIX'), ('skew', 'SKEW'), ('vix9d', 'VIX9D'), ('vix3m', 'VIX3M')]:
     url = f'https://cdn.cboe.com/api/global/us_indices/daily_prices/{sym}_History.csv'
     try:
-        text = None
-        for i in range(3):
-            try:
-                with urlopen(Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=45) as r:
-                    text = r.read().decode('utf-8-sig')
-                break
-            except Exception:
-                if i == 2:
-                    raise
-                time.sleep(3 * (i + 1))
+        text = get(url).decode('utf-8-sig')
         lines = text.splitlines()
         start = next(i for i, l in enumerate(lines) if l.strip().upper().startswith('DATE,'))
         hist = {}
@@ -53,8 +67,85 @@ try:
     ok += 1
 except Exception as e:
     errors.append(f'NVDA 更新失败，若有旧值则保留并展示其原日期：{e}')
+# --- Squeezemetrics DIX / GEX（日终 CSV，单位：美元，页面以十亿显示）---
+SQZ = 'https://squeezemetrics.com/monitor/static/DIX.csv'
+try:
+    text = get(SQZ, {'User-Agent': BROWSER['User-Agent']}).decode('utf-8-sig')
+    gex, dix = {}, {}
+    for row in csv.DictReader(io.StringIO(text)):
+        try:
+            d = datetime.strptime(row['date'].strip(), '%Y-%m-%d').date().isoformat()
+            g, x = float(row['gex']), float(row['dix'])
+            if math.isfinite(g):
+                gex[d] = round(g / 1e9, 3)
+            if math.isfinite(x) and 0 < x < 1:
+                dix[d] = round(x * 100, 2)
+        except (ValueError, KeyError, TypeError):
+            pass
+    if not gex:
+        raise ValueError('no valid GEX rows')
+    series['sqz_gex'] = {'source': SQZ, 'unit': '十亿美元（Squeezemetrics 口径）',
+                         'history': [{'date': d, 'value': v} for d, v in sorted(gex.items())[-260:]]}
+    series['dix'] = {'source': SQZ, 'unit': '%', 'history': [{'date': d, 'value': v} for d, v in sorted(dix.items())[-260:]]}
+    ok += 1
+except Exception as e:
+    errors.append(f'Squeezemetrics GEX 更新失败，若有旧值则保留并展示其原日期：{e}')
+
+# --- Cboe SPX 延迟期权链 → Dealer Gamma（自算，逐日存档）---
+CHAIN = 'https://cdn.cboe.com/api/global/delayed_quotes/options/_SPX.json'
+try:
+    import re
+    import numpy as np
+    raw = json.loads(get(CHAIN, BROWSER, timeout=120).decode('utf-8'))['data']
+    S = float(raw['current_price'])
+    asof = datetime.fromisoformat(raw['last_trade_time']).date()
+    et = ZoneInfo('America/New_York')
+    now = datetime.combine(asof, datetime.min.time(), et).replace(hour=16)
+    pat = re.compile(r'^([A-Z]+)(\d{6})([CP])(\d{8})$')
+    K, T, IV, OI, SIGN = [], [], [], [], []
+    for o in raw['options']:
+        m = pat.match(o.get('option', ''))
+        oi, iv = float(o.get('open_interest') or 0), float(o.get('iv') or 0)
+        if not m or oi <= 0:
+            continue
+        exp = datetime.strptime(m.group(2), '%y%m%d').replace(hour=16, tzinfo=et)
+        t = (exp - now).total_seconds() / (365 * 86400)
+        if t <= 0:
+            continue  # 当日已到期合约不计入
+        sign = 1.0 if m.group(3) == 'C' else -1.0
+        K.append(int(m.group(4)) / 1000); T.append(t); IV.append(iv); OI.append(oi); SIGN.append(sign)
+    if len(K) < 1000:
+        raise ValueError(f'too few contracts with OI: {len(K)}')
+    K, T, IV, OI, SIGN = map(np.array, (K, T, IV, OI, SIGN))
+    # 假设：做市商持有看涨多头、看跌空头；单位 = 每 1% 指数变动的美元 Gamma 敞口。
+    # Cboe 返回的 gamma 只保留 4 位小数，远月合约误差很大，因此用各合约 IV 以 Black-Scholes（r=q=0）重算。
+    v = (IV > 0) & np.isfinite(IV)
+    sd = IV[v] * np.sqrt(T[v])
+
+    def gex_at(x):
+        d1 = (np.log(x / K[v]) + 0.5 * sd * sd) / sd
+        gm = np.exp(-0.5 * d1 * d1) / (np.sqrt(2 * np.pi) * x * sd)
+        return float(np.sum(SIGN[v] * gm * OI[v] * 100 * x * x * 0.01)) / 1e9
+
+    total = gex_at(S)
+    # Gamma Flip：在现价 ±15% 区间扫描 Gamma 曲线，取离现价最近的零点
+    levels = S * np.linspace(0.85, 1.15, 121)
+    prof = [gex_at(x) for x in levels]
+    flips = [levels[i] - prof[i] * (levels[i + 1] - levels[i]) / (prof[i + 1] - prof[i])
+             for i in range(len(prof) - 1) if prof[i] == 0 or prof[i] * prof[i + 1] < 0]
+    flip = round(float(min(flips, key=lambda f: abs(f - S))), 1) if flips else None
+    hist = {r['date']: r for r in series.get('dealer_gamma', {}).get('history', [])}
+    hist[asof.isoformat()] = {'date': asof.isoformat(), 'value': round(total, 3), 'spot': round(S, 2),
+                              'flip': flip, 'contracts': int(v.sum())}
+    series['dealer_gamma'] = {'source': CHAIN, 'unit': '十亿美元 / 1% 变动（自算：BS 重算，看涨多头、看跌空头假设）',
+                              'history': [hist[d] for d in sorted(hist)][-260:]}
+    ok += 1
+except Exception as e:
+    errors.append(f'Cboe 期权链 Dealer Gamma 更新失败，若有旧值则保留并展示其原日期：{e}')
+
+TOTAL = 8
 data = {'generated_at': datetime.now(timezone.utc).isoformat(), 'series': series, 'errors': errors, 'successful_sources': ok}
 (ROOT / 'data.json').write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
-print(f'Updated {ok}/6 sources; {len(errors)} errors')
+print(f'Updated {ok}/{TOTAL} sources; {len(errors)} errors')
 if ok == 0:
     raise SystemExit('All sources failed')

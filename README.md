@@ -14,4 +14,4 @@
     python -m http.server 8000
 
 ## 数据边界
-Cboe：VIX、VVIX、SKEW、VIX9D、VIX3M 日终 CSV。NVDA：Yahoo Finance 未复权日终收盘。GEX、Dealer Gamma、Net Delta、VIXEQ、DSPX、Put/Call 未接入。单个来源失败会保留旧值并显示其原日期，全部失败则任务失败。尚未端到端验证数据源与部署。
+Cboe：VIX、VVIX、SKEW、VIX9D、VIX3M 日终 CSV。NVDA：Yahoo Finance 未复权日终收盘。Squeezemetrics：DIX 与 GEX 日终 CSV（其自有口径）。Dealer Gamma：由 Cboe SPX 延迟期权链自算——Cboe 返回的 gamma 只有 4 位小数，远月误差大，因此用各合约 IV 以 Black-Scholes（r=q=0）重算；假设做市商持有看涨多头、看跌空头，单位为每 1% 变动的美元敞口，并在 ±15% 区间扫描求 Gamma Flip。期权链无历史，每次运行先读取线上上一份 data.json 再追加当日记录，形成逐日存档。Net Delta、VIXEQ、DSPX、Put/Call 未接入。单个来源失败会保留旧值并显示其原日期，全部失败则任务失败。
