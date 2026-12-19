@@ -143,7 +143,57 @@ try:
 except Exception as e:
     errors.append(f'Cboe 期权链 Dealer Gamma 更新失败，若有旧值则保留并展示其原日期：{e}')
 
-TOTAL = 8
+# --- Cboe 每日期权统计 → Put/Call（成交量口径，官方公布值）---
+PC_URL = 'https://cdn.cboe.com/data/us/options/market_statistics/daily/{}_daily_options'
+PC_KEYS = {'pc_equity': 'EQUITY PUT/CALL RATIO', 'pc_total': 'TOTAL PUT/CALL RATIO', 'pc_index': 'INDEX PUT/CALL RATIO'}
+try:
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+    ny = datetime.now(ZoneInfo('America/New_York'))
+    last_day = ny.date() if ny.hour >= 18 else ny.date() - timedelta(days=1)  # 盘中文件可能不完整
+    have = {k: {r['date']: r['value'] for r in series.get(k, {}).get('history', [])} for k in PC_KEYS}
+    known = sorted(set().union(*[set(v) for v in have.values()]))
+    # 首次运行回补约一年；之后从最近已存日期往前 5 天起重抓（覆盖 Cboe 事后修订）
+    start = (datetime.fromisoformat(known[-1]).date() - timedelta(days=5)) if known else last_day - timedelta(days=380)
+    days = [start + timedelta(days=i) for i in range((last_day - start).days + 1)]
+    days = [d for d in days if d.weekday() < 5]
+
+    def fetch_pc(d):
+        try:
+            return d, json.loads(get(PC_URL.format(d.isoformat()), {'User-Agent': BROWSER['User-Agent']}, tries=2, timeout=30))
+        except Exception as e:
+            return d, e
+
+    with ThreadPoolExecutor(8) as ex:
+        res = list(ex.map(fetch_pc, days))
+    got, fails = 0, 0
+    for d, r in res:
+        if isinstance(r, Exception):
+            if '403' not in str(r) and '404' not in str(r):
+                fails += 1  # 403/404 = 非交易日或尚未发布
+            continue
+        ratios = {x['name'].strip().upper(): x['value'] for x in r.get('ratios', [])}
+        for k, name in PC_KEYS.items():
+            try:
+                v = float(ratios[name])
+                if math.isfinite(v) and v > 0:
+                    have[k][d.isoformat()] = v
+            except (KeyError, ValueError, TypeError):
+                pass
+        got += 1
+    if not any(have.values()):
+        raise ValueError('no Put/Call observations')
+    for k in PC_KEYS:
+        series[k] = {'source': PC_URL.format(max(have[k])) if have[k] else PC_URL.format(''), 'unit': '成交量 Put/Call',
+                     'history': [{'date': d, 'value': v} for d, v in sorted(have[k].items())[-260:]]}
+    print(f'Put/Call: requested {len(days)} weekdays, {got} files, {fails} non-403 failures')
+    if fails and not got:
+        raise ValueError(f'{fails} requests failed')
+    ok += 1
+except Exception as e:
+    errors.append(f'Cboe Put/Call 更新失败，若有旧值则保留并展示其原日期：{e}')
+
+TOTAL = 9
 data = {'generated_at': datetime.now(timezone.utc).isoformat(), 'series': series, 'errors': errors, 'successful_sources': ok}
 (ROOT / 'data.json').write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
 print(f'Updated {ok}/{TOTAL} sources; {len(errors)} errors')
