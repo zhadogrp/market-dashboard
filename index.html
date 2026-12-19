@@ -5,7 +5,7 @@
 <div class="grid" id="cards"></div>
 <div class="box"><h2>期限结构（同日配对）</h2><div id="ratios"></div><p class="muted">VIX9D/VIX 与 VIX/VIX3M 仅使用双方共同的最近日期。走势图为最近 60 个可用观测值。</p></div>
 <div class="box"><h2>尚未接入的专有/额外数据</h2><p>VIXEQ、DSPX、Put/Call、SPX GEX、Dealer Aggregate Gamma、Net Delta Flow 未接入。不以代理指标冒充，也不重算原版压力分数与风险阶段。</p></div>
-<div class="box"><details id="lg"><summary>原版历史情景模拟（手动展开；不是今日市场状态）</summary><div class="warn">下方预设行情、压力分数、风险阶段与清单均来自原版历史模拟，与上方每日行情无关。需要仓库中存在 legacy.html。</div><iframe id="legacy" sandbox="allow-scripts" title="原版历史情景模拟"></iframe></details></div>
+<div class="box"><details id="lg"><summary>原版历史情景模拟（手动展开；不是今日市场状态）</summary><div class="warn">下方预设行情、压力分数、风险阶段与清单均来自原版历史模拟，与上方每日行情无关。</div><iframe id="legacy" sandbox="allow-scripts" title="原版历史情景模拟"></iframe></details></div>
 <p class="muted">来源：Cboe 官方历史日终 CSV；NVDA 来自 Yahoo Finance / yfinance。以各指标行情日期为准。数据源可能延迟、失败或变更；阈值未经本项目回测验证。</p></main>
 <script>
 const $=id=>document.getElementById(id);let busy=false;

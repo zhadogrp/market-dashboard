@@ -4,7 +4,7 @@
 
 ## 部署
 1. Settings > Pages > Source 选择 GitHub Actions。
-2. 上传 legacy.html（原版历史情景，可选）到仓库根目录。
+2. legacy.html 为原版 Google Sites 页面源码（历史情景模拟），已包含在仓库中。
 3. Actions > Daily market dashboard > Run workflow。
 4. 定时：周二至周六 UTC 01:30、07:30（香港 09:30、15:30）。GitHub 定时任务可能延迟；公开仓库 60 天无活动可能被停用。
 
