@@ -35,7 +35,7 @@ if not old.get('series'):
 series = dict(old.get('series', {}))
 errors = []
 ok = 0
-for key, sym in [('vix', 'VIX'), ('vvix', 'VVIX'), ('skew', 'SKEW'), ('vix9d', 'VIX9D'), ('vix3m', 'VIX3M')]:
+for key, sym in [('vix', 'VIX'), ('vvix', 'VVIX'), ('skew', 'SKEW'), ('vix9d', 'VIX9D'), ('vix3m', 'VIX3M'), ('vixeq', 'VIXEQ'), ('dspx', 'DSPX')]:
     url = f'https://cdn.cboe.com/api/global/us_indices/daily_prices/{sym}_History.csv'
     try:
         text = get(url).decode('utf-8-sig')
@@ -70,6 +70,28 @@ try:
     ok += 1
 except Exception as e:
     errors.append(f'NVDA 更新失败，若有旧值则保留并展示其原日期：{e}')
+# --- VIXEQ / DSPX：Cboe 官方 CSV 为主源（上面循环），Yahoo（yfinance ^VIXEQ / ^DSPX）逐日核验 ---
+# Cboe 失败时不用 Yahoo 顶替，只保留旧值；核验结果写入 series[k]['check']，偏差 > 0.5% 记为不一致并报错
+for key, ysym in [('vixeq', '^VIXEQ'), ('dspx', '^DSPX')]:
+    try:
+        import yfinance as yf
+        fr = yf.Ticker(ysym).history(period='1mo', interval='1d', auto_adjust=False)
+        yv = {i.date().isoformat(): float(r['Close']) for i, r in fr.iterrows() if math.isfinite(float(r['Close']))}
+        cb = {r['date']: r['value'] for r in series.get(key, {}).get('history', [])[-10:]}
+        common = sorted(set(cb) & set(yv))[-5:]
+        if not common:
+            raise ValueError('no overlapping dates with Cboe')
+        diffs = {d: round((yv[d] / cb[d] - 1) * 100, 3) for d in common}
+        worst = max(abs(v) for v in diffs.values())
+        series[key]['check'] = {'source': f'https://finance.yahoo.com/quote/{ysym}/history/', 'dates': common,
+                                'yahoo_last': yv[common[-1]], 'max_abs_diff_pct': worst, 'consistent': worst <= 0.5,
+                                'cboe_last_date': max(cb), 'yahoo_last_date': max(yv)}
+        if worst > 0.5:
+            errors.append(f'{ysym} 与 Cboe 核验不一致：最大偏差 {worst:.2f}%（{diffs}）')
+    except Exception as e:
+        if key in series:
+            series[key]['check'] = {'source': f'https://finance.yahoo.com/quote/{ysym}/history/', 'error': str(e)}
+        errors.append(f'{ysym} Yahoo 核验失败（不影响 Cboe 主源）：{e}')
 # --- Squeezemetrics DIX / GEX（日终 CSV，单位：美元，页面以十亿显示）---
 SQZ = 'https://squeezemetrics.com/monitor/static/DIX.csv'
 try:
@@ -239,7 +261,7 @@ try:
 except Exception as e:
     errors.append(f'Obelion 净 Delta 更新失败，若有旧值则保留并展示其原日期：{e}')
 
-TOTAL = 10
+TOTAL = 12
 
 # --- 每日摘要（文字说明，规则生成，只描述走势与历史位置，不给交易建议）---
 def _hist(k):
@@ -343,6 +365,28 @@ try:
 except Exception as e:
     summary.append({'topic': '净 Delta', 'date': None, 'text': f'净 Delta 摘要生成失败：{e}'})
 
+try:
+    eqh, vxm, dsh = _hist('vixeq'), {r['date']: r['value'] for r in _hist('vix')}, _hist('dspx')
+    rat = [(r['date'], r['value'] / vxm[r['date']], r['value'], vxm[r['date']]) for r in eqh if vxm.get(r['date'])]
+    if len(rat) >= 21:
+        d0, x, e0, v0 = rat[-1]
+        rv = [r[1] for r in rat]
+        a5, a5p = _avg(rv[-5:]), _avg(rv[-10:-5])
+        t = (f"离散度（{d0}）：VIXEQ {e0:.2f}、VIX {v0:.2f}，比值 {x:.3f}（日变动 {x - rv[-2]:+.3f}，近一年 {_pct(rv[-252:], x)} 分位；"
+             f"近 5 日均值 {a5:.3f}，较前 5 日 {a5p:.3f} {'回升' if a5 > a5p + 0.03 else '回落' if a5 < a5p - 0.03 else '基本持平'}）。"
+             "比值越低表示个股波动相对指数越小、隐含相关性越高，按原版规则压力越大"
+             + ('；已低于原版 2.0 的高相关警戒线' if x < 2.0 else '') + '。')
+        if dsh:
+            dv = [r['value'] for r in dsh]
+            t += f"DSPX（{dsh[-1]['date']}）{dv[-1]:.2f}，日变动 {dv[-1] - dv[-2]:+.2f}，近一年 {_pct(dv[-252:], dv[-1])} 分位（只展示，不计分）。"
+        chk = [f"{n} {'一致' if c.get('consistent') else '偏差 %.2f%%，需核查' % c['max_abs_diff_pct'] if 'max_abs_diff_pct' in c else '核验失败'}"
+               for n, c in [('VIXEQ', series.get('vixeq', {}).get('check')), ('DSPX', series.get('dspx', {}).get('check'))] if c]
+        if chk:
+            t += 'Yahoo 核验（最近 5 个共同交易日）：' + '，'.join(chk) + '。'
+        summary.append({'topic': '离散度', 'date': d0, 'text': t})
+except Exception as e:
+    summary.append({'topic': '离散度', 'date': None, 'text': f'离散度摘要生成失败：{e}'})
+
 # --- 压力分数：GEX 门槛按 Squeezemetrics 近一年（252 个交易日）滚动分位重设 ---
 # 原版：gexScore = clamp((20 - GEX) / 140 * 12, 0, 12)，即 +20B 得 0 分、-120B 得满分；
 # 阶段规则另用 -50（恶化）、-30 与 +25（修复）。Squeezemetrics 口径数值规模不同，改为分位映射：
@@ -386,7 +430,9 @@ try:
             ('vix9d_vix', 'VIX9D / VIX', 6, lambda x: (x - 0.88) / 0.24 * 6, paired('vix9d', 'vix')),
             ('pc_equity', '股票 Put/Call', 6, lambda x: (x - 0.50) / 0.40 * 6, last('pc_equity')),
             ('pc_total', '总体 Put/Call', 5, lambda x: (x - 0.80) / 0.55 * 5, last('pc_total')),
-            ('pc_index', '指数 Put/Call', 4, lambda x: (x - 1.00) / 0.40 * 4, last('pc_index'))]
+            ('pc_index', '指数 Put/Call', 4, lambda x: (x - 1.00) / 0.40 * 4, last('pc_index')),
+            # 原版 dispScore = clamp((2.5 − VIXEQ/VIX) / (2.5 − 1.35) × 15, 0, 15)；比值越低、隐含相关性越高、压力越大
+            ('vixeq_vix', 'VIXEQ / VIX 离散度', 15, lambda x: (2.5 - x) / 1.15 * 15, paired('vixeq', 'vix'))]
     for k, lab, mx, f, (x, d) in orig:
         if x is not None:
             parts[k] = {'label': lab, 'max': mx, 'date': d, 'input': round(x, 4), 'score': _clamp(f(x), 0, mx), 'rule': '原版公式'}
@@ -394,7 +440,9 @@ try:
     DG_MIN = 60
     dg = _hist('dealer_gamma')
     dwin = [x['value'] for x in dg[-252:]]
-    missing = {'Dealer Agg Gamma': 10, 'Net Delta Flow': 8, 'VIXEQ/VIX 离散度': 15}
+    missing = {'Dealer Agg Gamma': 10, 'Net Delta Flow': 8}
+    if 'vixeq_vix' not in parts:
+        missing['VIXEQ/VIX 离散度'] = 15
     dg_cal = {'window': len(dwin), 'min_required': DG_MIN, 'from': dg[-252:][0]['date'] if dg else None, 'to': dg[-1]['date'] if dg else None}
     if len(dwin) >= DG_MIN:
         dg_cal.update({f'p{p}': round(_q(dwin, p), 3) for p in (1, 10, 20, 50, 60)})
@@ -445,7 +493,7 @@ try:
               'gex_phase_thresholds': {'恶化（原 -50B）': cal['p10'], '修复（原 -30B）': cal['p20'], '修复（原 +25B）': cal['p60']},
               'gex_percentile_now': _pct(win, gex_now)}
     summary.append({'topic': '压力分数', 'date': g[-1]['date'],
-                    'text': f"压力分数（已接入分项）：{got:.1f} / {cap} 分。GEX 分项 {parts['gex']['score']:.1f} / 12（{gex_now:+.2f}B，近一年 {stress['gex_percentile_now']:.0f} 分位；门槛按近一年分位重设：P50 {cal['p50']:+.2f}B 起计分，P1 {cal['p1']:+.2f}B 满分）。" + (f"Dealer Gamma 分项 {parts['dealer_gamma']['score']:.1f} / 10（{dg[-1]['value']:+.2f}B，存档内 {dg_cal['percentile_now']} 分位）。" if 'dealer_gamma' in parts else f"Dealer Gamma 分项按同样分位方法计分，存档 {len(dwin)} / {DG_MIN} 个交易日，满额前不计分。") + (f"Net Delta 分项 {parts['net_delta']['score']:.1f} / 8（{nd[-1]['value']:+.1f}B，{nd[-1]['src']}，存档内 {nd_cal['percentile_now']} 分位）。" if 'net_delta' in parts else f"Net Delta 分项按同样分位方法计分，存档 {len(nwin)} / {ND_MIN} 个交易日，满额前不计分。") + "未接入：" + '、'.join(f'{k} {v} 分' for k, v in missing.items()) + "，不折算为百分制。"})
+                    'text': f"压力分数（已接入分项）：{got:.1f} / {cap} 分。GEX 分项 {parts['gex']['score']:.1f} / 12（{gex_now:+.2f}B，近一年 {stress['gex_percentile_now']:.0f} 分位；门槛按近一年分位重设：P50 {cal['p50']:+.2f}B 起计分，P1 {cal['p1']:+.2f}B 满分）。" + (f"Dealer Gamma 分项 {parts['dealer_gamma']['score']:.1f} / 10（{dg[-1]['value']:+.2f}B，存档内 {dg_cal['percentile_now']} 分位）。" if 'dealer_gamma' in parts else f"Dealer Gamma 分项按同样分位方法计分，存档 {len(dwin)} / {DG_MIN} 个交易日，满额前不计分。") + (f"Net Delta 分项 {parts['net_delta']['score']:.1f} / 8（{nd[-1]['value']:+.1f}B，{nd[-1]['src']}，存档内 {nd_cal['percentile_now']} 分位）。" if 'net_delta' in parts else f"Net Delta 分项按同样分位方法计分，存档 {len(nwin)} / {ND_MIN} 个交易日，满额前不计分。") + (f"离散度分项 {parts['vixeq_vix']['score']:.1f} / 15（VIXEQ/VIX {parts['vixeq_vix']['input']:.3f}，原版公式）。" if 'vixeq_vix' in parts else '') + ("未接入：" + '、'.join(f'{k} {v} 分' for k, v in missing.items()) + "，不折算为百分制。" if missing else "全部分项已接入。")})
 except Exception as e:
     errors.append(f'压力分数计算失败：{e}')
 
