@@ -338,7 +338,7 @@ try:
                 diff = c['replica'] - o['value']
                 t += (f"；按 Obelion 范围复现 {c['replica']:+.2f}B，与 Obelion 相差 {diff:+.2f}B"
                       + ('，口径一致' if abs(diff) <= 1 else '，出现偏差，需核查'))
-        t += f"。两口径均自 2026-12-18 起逐日存档（Obelion {len(ob_h)} 天、自算 {len(cb_h)} 天），暂不计入压力分数；月度/季度到期日前后数值会因合约到期大幅跳变。"
+        t += f"。两口径逐日存档（Obelion 自 {ob_h[0]['date'] if ob_h else '—'}、自算自 {cb_h[0]['date'] if cb_h else '—'} 起，Obelion {len(ob_h)} 天、自算 {len(cb_h)} 天），以 Obelion 日水平值为主、缺失日用复现值补齐，满 60 个交易日后按分位计入压力分数；月度/季度到期日前后数值会因合约到期大幅跳变。"
         summary.append({'topic': '净 Delta', 'date': (ob_h or cb_h)[-1]['date'], 'text': t})
 except Exception as e:
     summary.append({'topic': '净 Delta', 'date': None, 'text': f'净 Delta 摘要生成失败：{e}'})
@@ -406,18 +406,46 @@ try:
                                  'rule': f"≥ P50 {dg_cal['p50']:+.2f}B 得 0 分，≤ P1 {dg_cal['p1']:+.2f}B 得满分 10 分"}
         missing.pop('Dealer Agg Gamma')
         dg_cal['percentile_now'] = _pct(dwin, dg[-1]['value'])
+
+    # Net Delta Flow（8 分）：同样的分位方法。
+    # 口径：以 Obelion 净 DEX 为主（≤180 天到期、行权价 ±20%，Delta×OI×100×SPX，不翻转符号），
+    #       Obelion 缺失的日期用自算复现值（同一口径，2026-12-18 验证与 Obelion 分毫不差）补齐；
+    # 取值：每日水平值（与原版 (20 − netDelta)/160 × 8 一致，越负压力越大），不用日变化量；
+    # 门槛：存档 P50 为 0 分点、P1 为满分点；原版修复条件 netDelta ≥ 0 对应 P40；存档满 60 个交易日后启用，最长 252 日滚动。
+    ND_MIN = 60
+    nd_map = {r['date']: {'date': r['date'], 'value': r['replica'], 'src': '自算复现'}
+              for r in _hist('dex_cboe') if isinstance(r.get('replica'), (int, float))}
+    nd_map.update({r['date']: {'date': r['date'], 'value': r['value'], 'src': 'Obelion'} for r in _hist('dex_obelion')})
+    nd = [nd_map[d] for d in sorted(nd_map)]
+    nwin = [x['value'] for x in nd[-252:]]
+    nd_cal = {'window': len(nwin), 'min_required': ND_MIN, 'from': nd[-252:][0]['date'] if nd else None,
+              'to': nd[-1]['date'] if nd else None,
+              'obelion_days': sum(1 for x in nd[-252:] if x['src'] == 'Obelion'),
+              'replica_days': sum(1 for x in nd[-252:] if x['src'] != 'Obelion')}
+    if len(nwin) >= ND_MIN:
+        nd_cal.update({f'p{p}': round(_q(nwin, p), 2) for p in (1, 10, 20, 40, 50)})
+        nspan = nd_cal['p50'] - nd_cal['p1']
+        if nspan <= 0:
+            raise ValueError('net delta percentile span is zero')
+        parts['net_delta'] = {'label': f"Net Delta（{nd[-1]['src']}，分位门槛）", 'max': 8, 'date': nd[-1]['date'], 'input': nd[-1]['value'],
+                              'score': _clamp((nd_cal['p50'] - nd[-1]['value']) / nspan * 8, 0, 8),
+                              'rule': f"≥ P50 {nd_cal['p50']:+.1f}B 得 0 分，≤ P1 {nd_cal['p1']:+.1f}B 得满分 8 分"}
+        missing.pop('Net Delta Flow')
+        nd_cal['percentile_now'] = _pct(nwin, nd[-1]['value'])
     for v in parts.values():
         v['score'] = round(v['score'], 2)
     got = round(sum(v['score'] for v in parts.values()), 1)
     cap = sum(v['max'] for v in parts.values())
     stress = {'partial_score': got, 'available_max': cap,
               'missing': missing, 'dealer_gamma_calibration': dg_cal,
+              'net_delta_calibration': nd_cal,
+              'net_delta_phase_thresholds': ({'修复（原 ≥ 0）': nd_cal['p40']} if 'p50' in nd_cal else None),
               'dealer_gamma_phase_thresholds': ({'恶化（原 -4.5B）': dg_cal['p10'], '宏观防御（原 -8.6B）': dg_cal['p1'], '修复（原 +1.5B）': dg_cal['p60']} if 'p50' in dg_cal else None),
               'components': parts, 'gex_calibration': cal,
               'gex_phase_thresholds': {'恶化（原 -50B）': cal['p10'], '修复（原 -30B）': cal['p20'], '修复（原 +25B）': cal['p60']},
               'gex_percentile_now': _pct(win, gex_now)}
     summary.append({'topic': '压力分数', 'date': g[-1]['date'],
-                    'text': f"压力分数（已接入分项）：{got:.1f} / {cap} 分。GEX 分项 {parts['gex']['score']:.1f} / 12（{gex_now:+.2f}B，近一年 {stress['gex_percentile_now']:.0f} 分位；门槛按近一年分位重设：P50 {cal['p50']:+.2f}B 起计分，P1 {cal['p1']:+.2f}B 满分）。" + (f"Dealer Gamma 分项 {parts['dealer_gamma']['score']:.1f} / 10（{dg[-1]['value']:+.2f}B，存档内 {dg_cal['percentile_now']} 分位）。" if 'dealer_gamma' in parts else f"Dealer Gamma 分项按同样分位方法计分，存档 {len(dwin)} / {DG_MIN} 个交易日，满额前不计分。") + "未接入：" + '、'.join(f'{k} {v} 分' for k, v in missing.items()) + "，不折算为百分制。"})
+                    'text': f"压力分数（已接入分项）：{got:.1f} / {cap} 分。GEX 分项 {parts['gex']['score']:.1f} / 12（{gex_now:+.2f}B，近一年 {stress['gex_percentile_now']:.0f} 分位；门槛按近一年分位重设：P50 {cal['p50']:+.2f}B 起计分，P1 {cal['p1']:+.2f}B 满分）。" + (f"Dealer Gamma 分项 {parts['dealer_gamma']['score']:.1f} / 10（{dg[-1]['value']:+.2f}B，存档内 {dg_cal['percentile_now']} 分位）。" if 'dealer_gamma' in parts else f"Dealer Gamma 分项按同样分位方法计分，存档 {len(dwin)} / {DG_MIN} 个交易日，满额前不计分。") + (f"Net Delta 分项 {parts['net_delta']['score']:.1f} / 8（{nd[-1]['value']:+.1f}B，{nd[-1]['src']}，存档内 {nd_cal['percentile_now']} 分位）。" if 'net_delta' in parts else f"Net Delta 分项按同样分位方法计分，存档 {len(nwin)} / {ND_MIN} 个交易日，满额前不计分。") + "未接入：" + '、'.join(f'{k} {v} 分' for k, v in missing.items()) + "，不折算为百分制。"})
 except Exception as e:
     errors.append(f'压力分数计算失败：{e}')
 
