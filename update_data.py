@@ -201,7 +201,7 @@ def _hist(k):
 
 
 def _pct(vals, x):
-    return 100.0 * sum(v <= x for v in vals) / len(vals) if vals else None
+    return math.floor(100.0 * sum(v <= x for v in vals) / len(vals) + 0.5) if vals else None  # 整数分位，四舍五入
 
 
 def _avg(vals):
@@ -273,7 +273,68 @@ try:
 except Exception as e:
     summary.append({'topic': 'Dealer Gamma', 'date': None, 'text': f'Dealer Gamma 摘要生成失败：{e}'})
 
-data = {'generated_at': datetime.now(timezone.utc).isoformat(), 'series': series, 'summary': summary, 'errors': errors, 'successful_sources': ok}
+# --- 压力分数：GEX 门槛按 Squeezemetrics 近一年（252 个交易日）滚动分位重设 ---
+# 原版：gexScore = clamp((20 - GEX) / 140 * 12, 0, 12)，即 +20B 得 0 分、-120B 得满分；
+# 阶段规则另用 -50（恶化）、-30 与 +25（修复）。Squeezemetrics 口径数值规模不同，改为分位映射：
+#   0 分点 = P50，满分点 = P1，恶化门槛(-50) = P10，修复门槛(-30) = P20，修复门槛(+25) = P60
+def _clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+def _q(vals, p):
+    v = sorted(vals); i = (len(v) - 1) * p / 100; lo = int(i); hi = min(lo + 1, len(v) - 1)
+    return v[lo] + (v[hi] - v[lo]) * (i - lo)
+
+
+stress = None
+try:
+    g = _hist('sqz_gex')
+    win = [x['value'] for x in g[-252:]]
+    if len(win) < 200:
+        raise ValueError(f'GEX history too short: {len(win)}')
+    cal = {f'p{p}': round(_q(win, p), 3) for p in (1, 10, 20, 50, 60)}
+    cal.update({'window': len(win), 'from': g[-252:][0]['date'], 'to': g[-1]['date']})
+    gex_now = g[-1]['value']
+    span = cal['p50'] - cal['p1']
+    parts = {}
+    parts['gex'] = {'label': 'SPX GEX（Squeezemetrics，分位门槛）', 'max': 12, 'date': g[-1]['date'], 'input': gex_now,
+                    'score': _clamp((cal['p50'] - gex_now) / span * 12, 0, 12),
+                    'rule': f"≥ P50 {cal['p50']:+.2f}B 得 0 分，≤ P1 {cal['p1']:+.2f}B 得满分 12 分"}
+
+    def last(k):
+        h = _hist(k); return (h[-1]['value'], h[-1]['date']) if h else (None, None)
+
+    def paired(a, b):
+        hb = {r['date']: r['value'] for r in _hist(b)}
+        r = next((x for x in reversed(_hist(a)) if hb.get(x['date'])), None)
+        return (r['value'] / hb[r['date']], r['date']) if r else (None, None)
+
+    # 其余已接入分项沿用原版公式与门槛（单位一致）
+    orig = [('vix', 'VIX', 15, lambda x: (x - 14) / 22 * 15, last('vix')),
+            ('vvix', 'VVIX', 10, lambda x: (x - 85) / 50 * 10, last('vvix')),
+            ('vix_vix3m', 'VIX / VIX3M', 9, lambda x: (x - 0.88) / 0.24 * 9, paired('vix', 'vix3m')),
+            ('vix9d_vix', 'VIX9D / VIX', 6, lambda x: (x - 0.88) / 0.24 * 6, paired('vix9d', 'vix')),
+            ('pc_equity', '股票 Put/Call', 6, lambda x: (x - 0.50) / 0.40 * 6, last('pc_equity')),
+            ('pc_total', '总体 Put/Call', 5, lambda x: (x - 0.80) / 0.55 * 5, last('pc_total')),
+            ('pc_index', '指数 Put/Call', 4, lambda x: (x - 1.00) / 0.40 * 4, last('pc_index'))]
+    for k, lab, mx, f, (x, d) in orig:
+        if x is not None:
+            parts[k] = {'label': lab, 'max': mx, 'date': d, 'input': round(x, 4), 'score': _clamp(f(x), 0, mx), 'rule': '原版公式'}
+    for v in parts.values():
+        v['score'] = round(v['score'], 2)
+    got = round(sum(v['score'] for v in parts.values()), 1)
+    cap = sum(v['max'] for v in parts.values())
+    stress = {'partial_score': got, 'available_max': cap,
+              'missing': {'Dealer Agg Gamma': 10, 'Net Delta Flow': 8, 'VIXEQ/VIX 离散度': 15},
+              'components': parts, 'gex_calibration': cal,
+              'gex_phase_thresholds': {'恶化（原 -50B）': cal['p10'], '修复（原 -30B）': cal['p20'], '修复（原 +25B）': cal['p60']},
+              'gex_percentile_now': _pct(win, gex_now)}
+    summary.append({'topic': '压力分数', 'date': g[-1]['date'],
+                    'text': f"压力分数（已接入分项）：{got:.1f} / {cap} 分。GEX 分项 {parts['gex']['score']:.1f} / 12（{gex_now:+.2f}B，近一年 {stress['gex_percentile_now']:.0f} 分位；门槛按近一年分位重设：P50 {cal['p50']:+.2f}B 起计分，P1 {cal['p1']:+.2f}B 满分）。Dealer Gamma、Net Delta、离散度共 33 分未接入，不折算为百分制。"})
+except Exception as e:
+    errors.append(f'压力分数计算失败：{e}')
+
+data = {'generated_at': datetime.now(timezone.utc).isoformat(), 'series': series, 'summary': summary, 'stress': stress, 'errors': errors, 'successful_sources': ok}
 (ROOT / 'data.json').write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
 for x in summary:
     print(x['text'])
