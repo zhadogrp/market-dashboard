@@ -10,6 +10,27 @@ assert.equal(engine.CHECKLIST_RISK.length+engine.CHECKLIST_RESET.length,8);
 assert.equal(m.available_max,82+(m.dealer_gamma_calibration.window>=60?10:0)+(m.net_delta_calibration.window>=60?8:0));
 assert.ok(Math.abs(engine.dailyScore(s,m)-m.partial_score)<.11);
 assert.throws(()=>engine.liveValues({...d,model_date:'1900-01-01'}));
+const core='vix vvix vix3m vix9d skew vixeq pc_equity pc_total pc_index sqz_gex dealer_gamma'.split(' ');
+const has=(k,day)=>d.series[k].history.some(r=>r.date===day && Number.isFinite(r.value));
+const deltaDays=new Set([...(d.series.dex_obelion?.history||[]).filter(r=>Number.isFinite(r.value)),
+  ...(d.series.dex_cboe?.history||[]).filter(r=>Number.isFinite(r.replica))].map(r=>r.date));
+assert.equal(d.model_date,[...deltaDays].sort().reverse().find(day=>core.every(k=>has(k,day))));
+for(const k of core) {
+  const copy=structuredClone(d);
+  copy.series[k].history=copy.series[k].history.filter(r=>r.date!==d.model_date);
+  assert.throws(()=>engine.liveValues(copy));
+}
+for(const k of ['nvda','dspx','dix']) {
+  const copy=structuredClone(d);
+  assert.equal(d.auxiliary_dates[k],d.series[k]?.history.findLast(r=>Number.isFinite(r.value))?.date??null);
+  for(const rows of [[{date:'2001-01-02',value:123}],[]]){
+    copy.series[k]={history:rows};
+    const v=engine.liveValues(copy);
+    if(k!=='dix') assert.equal(v[k],rows[0]?.value??null);
+    assert.equal(engine.dailyScore(v,m),engine.dailyScore(s,m));
+    assert.equal(engine.dailyRegime(v,m).stage,engine.dailyRegime(s,m).stage);
+  }
+}
 for(const [key,stage] of Object.entries({stage1:1,stage2:2,stage3_ext:3,stage4:4}))
   assert.equal(engine.detectRegime(engine.SCENARIOS[key].values).stage,stage,key);
 const empty={gex_calibration:{p1:-3,p10:1,p20:2,p50:5,p60:6},dealer_gamma_calibration:{window:59},net_delta_calibration:{window:59}};

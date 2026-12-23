@@ -177,6 +177,7 @@
   <main hidden class="max-w-[1440px] mx-auto px-4 sm:px-6 py-5 space-y-5">
 
     <div class="text-xs leading-6 text-slate-600 flex flex-wrap justify-between gap-x-4"><div><strong id="mode" class="text-blue-900"></strong> <span id="progress"></span></div><div><a href="#daily" class="text-blue-800">每日摘要与数据核验 ↓</a>　<button id="reload" class="text-blue-800">检查更新</button></div><p id="warnings" class="text-amber-800 w-full" role="status"></p></div>
+    <p id="aux-dates" class="text-xs text-slate-600"></p>
     <!-- 模块 1：四阶段反馈机制流程图 + 核心传导链条 -->
     <section class="bg-white border border-slate-200 rounded-lg p-4">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
@@ -1285,6 +1286,13 @@
             const dotEl = document.getElementById(`dot-${item.key}`);
             const badgeEl = document.getElementById(`badge-${item.key}`);
 
+            rangeEl.disabled=numEl.disabled=!Number.isFinite(val);
+            if(numEl.disabled){
+              numEl.value=''; numEl.placeholder='暂无';
+              badgeEl.textContent='暂无'; badgeEl.className='text-xs text-slate-500';
+              dotEl.className='w-2 h-2 rounded-full bg-slate-300';
+              return;
+            }
             if (numEl && document.activeElement !== numEl) {
               numEl.value = val.toFixed(item.decimals);
             }

@@ -4,6 +4,7 @@ let snapshot, dailyMode = true, busy = false;
 const byId = id => document.getElementById(id);
 const set = (id, value) => { byId(id).textContent = value };
 const finite = Number.isFinite;
+const auxRow = (d,k) => d.series[k]?.history?.findLast(r=>finite(r.value));
 function liveValues(d) {
   const date = d.model_date;
   if (!date || d.stress?.date !== date || Object.values(d.stress.components).some(c=>c.date!==date))
@@ -11,13 +12,14 @@ function liveValues(d) {
   const row = k => d.series[k]?.history.find(r=>r.date===date);
   const v = k => row(k)?.value;
   const s = {
-    vix:v('vix'), vvix:v('vvix'), skew:v('skew'), nvda:v('nvda'), dspx:v('dspx'),
+    vix:v('vix'), vvix:v('vvix'), skew:v('skew'),
     vixeqVix:v('vixeq')/v('vix'), vixVxv:v('vix')/v('vix3m'), vix9dVix:v('vix9d')/v('vix'),
     pcEquity:v('pc_equity'), pcIndex:v('pc_index'), pcTotal:v('pc_total'),
     spxGex:v('sqz_gex'), dealerGamma:v('dealer_gamma'),
     netDelta:v('dex_obelion') ?? row('dex_cboe')?.replica
   };
-  if(!Object.values(s).every(finite)) throw Error('同日行情不完整');
+  if(!Object.values(s).every(finite)) throw Error('核心指标同日行情不完整');
+  for(const k of ['nvda','dspx']) s[k]=auxRow(d,k)?.value ?? null;
   if(Math.abs(dailyScore(s,d.stress)-d.stress.partial_score)>.11) throw Error('评分复核未通过');
   return s;
 }
@@ -61,6 +63,8 @@ function dailyCheck(item,s,m) {
   return item.checkAuto(s);
 }
 function dailyStatus(item,v,s) {
+  if(item.key==='dspx' && activeScenarioKey==='live' && auxRow(snapshot,'dspx')?.date!==snapshot.model_date)
+    return 'pending';
   const k={dealerGamma:'dealer_gamma',spxGex:'gex',netDelta:'net_delta'}[item.key];
   if(!k) return item.evalStatus(v,s);
   const c=snapshot.stress[k+'_calibration'];
@@ -71,7 +75,13 @@ function dailyStatus(item,v,s) {
 function decorate(s,regime) {
   const m=snapshot.stress, d=m.dealer_gamma_calibration,n=m.net_delta_calibration,g=m.gex_calibration;
   const live=activeScenarioKey==='live';
-  set('basis',live?snapshot.model_date+' · 日终':(activeScenarioKey?SCENARIOS[activeScenarioKey].label:'手动推演')+' · 非实际行情');
+  set('basis',live?snapshot.model_date+' · 核心指标日终':(activeScenarioKey?SCENARIOS[activeScenarioKey].label:'手动推演')+' · 非实际行情');
+  for(const k of ['nvda','dspx']) {
+    const date=auxRow(snapshot,k)?.date;
+    set('hint-'+k,live?'辅助 · '+(date||'暂无'):findIndicatorMeta(k).thresholdText);
+  }
+  set('aux-dates',live?'辅助指标（不计分）：'+['nvda','dspx','dix'].map(k=>
+    k.toUpperCase()+' '+(auxRow(snapshot,k)?.date||'暂无')).join(' ｜ '):'');
   set('mode',live?'每日行情':dailyMode?'手动推演 · 每日分位门槛':'历史推演 · 原版固定门槛');
   set('progress',dailyMode?'Dealer Gamma '+d.window+' / '+d.min_required+' 日 · 净 Delta '+n.window+' / '+n.min_required+' 日。'+
     (m.available_max<100?'存档未满的分项不计分，相关条件待验证。':'全部分项已计入。'):'模拟值不写入存档。');
@@ -162,7 +172,8 @@ function setupInputs(values) {
     meta.decimals=['vixeqVix','vixVxv','vix9dVix','spxGex','dealerGamma'].includes(k)?3:2;
     for(const type of ['range','num']){
       const el=byId(type+'-'+k);
-      el.min=Math.min(meta.min,Math.floor(x*1000)/1000); el.max=Math.max(meta.max,Math.ceil(x*1000)/1000);
+      el.min=finite(x)?Math.min(meta.min,Math.floor(x*1000)/1000):meta.min;
+      el.max=finite(x)?Math.max(meta.max,Math.ceil(x*1000)/1000):meta.max;
       el.step=10**(-meta.decimals); el.setAttribute('aria-label',meta.name);
     }
   }

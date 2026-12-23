@@ -102,18 +102,23 @@ try:
     for row in csv.DictReader(io.StringIO(text)):
         try:
             d = datetime.strptime(row['date'].strip(), '%Y-%m-%d').date().isoformat()
-            g, x = float(row['gex']), float(row['dix'])
-            if math.isfinite(g):
-                gex[d] = round(g / 1e9, 3)
-            if math.isfinite(x) and 0 < x < 1:
-                dix[d] = round(x * 100, 2)
         except (ValueError, KeyError, TypeError):
-            pass
+            continue
+        for key, target in [('gex', gex), ('dix', dix)]:
+            try:
+                value = float(row[key])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if math.isfinite(value) and (key == 'gex' or 0 < value < 1):
+                target[d] = round(value / 1e9, 3) if key == 'gex' else round(value * 100, 2)
+    if dix:
+        series['dix'] = {'source': SQZ, 'unit': '%', 'history': [{'date': d, 'value': v} for d, v in sorted(dix.items())[-260:]]}
+    else:
+        errors.append('DIX 暂无有效数据，保留上次观测')
     if not gex:
         raise ValueError('no valid GEX rows')
     series['sqz_gex'] = {'source': SQZ, 'unit': '十亿美元（Squeezemetrics 口径）',
                          'history': [{'date': d, 'value': v} for d, v in sorted(gex.items())[-260:]]}
-    series['dix'] = {'source': SQZ, 'unit': '%', 'history': [{'date': d, 'value': v} for d, v in sorted(dix.items())[-260:]]}
     ok += 1
 except Exception as e:
     errors.append(f'Squeezemetrics GEX 更新失败，若有旧值则保留并展示其原日期：{e}')
@@ -403,7 +408,8 @@ def _q(vals, p):
 
 
 stress = None
-required = 'vix vvix vix3m vix9d skew vixeq dspx nvda pc_equity pc_total pc_index sqz_gex dealer_gamma'.split()
+required = 'vix vvix vix3m vix9d skew vixeq pc_equity pc_total pc_index sqz_gex dealer_gamma'.split()
+auxiliary = ('nvda', 'dspx', 'dix')
 def dates(k):
     return {r['date'] for r in _hist(k) if math.isfinite(r['value'])}
 
@@ -413,7 +419,8 @@ day_sets['net_delta'] = dates('dex_obelion') | {
 asof = max(set.intersection(*day_sets.values()), default=None)
 latest = {k: max(days, default=None) for k, days in day_sets.items()}
 if any(day != asof for day in latest.values()):
-    errors.append(f'各源日期不同，模型仅使用共同交易日：{asof or "暂无"}。各源最新值见历史明细。')
+    errors.append(f'核心指标日期不同，模型仅使用共同交易日：{asof or "暂无"}。各源最新值见历史明细。')
+aux_dates = {k: max(dates(k), default=None) for k in auxiliary}
 
 def model_hist(k):
     return [r for r in _hist(k) if r['date'] <= asof]
@@ -518,7 +525,7 @@ except Exception as e:
     errors.append(f'压力分数计算失败：{e}')
 
 data = {'generated_at': datetime.now(timezone.utc).isoformat(), 'series': series, 'summary': summary, 'stress': stress, 'errors': errors, 'successful_sources': ok}
-data.update(model_date=asof, latest_dates=latest)
+data.update(model_date=asof, latest_dates={**latest, **aux_dates}, auxiliary_dates=aux_dates)
 if not stress:
     raise SystemExit(f'保留上次发布，模型数据不完整：{errors}')
 (ROOT / 'data.json').write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2), encoding='utf-8')
