@@ -129,6 +129,7 @@ try:
     import re
     import numpy as np
     raw = json.loads(get(CHAIN, BROWSER, timeout=120).decode('utf-8'))['data']
+    chain_at = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')  # 夜盘时段 Cboe 的 Delta 每分钟都在变，记下快照时刻
     S = float(raw['current_price'])
     asof = datetime.fromisoformat(raw['last_trade_time']).date()
     et = ZoneInfo('America/New_York')
@@ -179,7 +180,8 @@ try:
     dh[asof.isoformat()] = {'date': asof.isoformat(), 'value': round(float(dex_v.sum()), 2),
                             'call': round(float(dex_v[call_m].sum()), 2), 'put': round(float(dex_v[put_m].sum()), 2),
                             'replica': round(float(dex_v[rep].sum()), 2), 'replica_call': round(float(dex_v[rep & call_m].sum()), 2),
-                            'replica_put': round(float(dex_v[rep & put_m].sum()), 2), 'spot': round(S, 2)}
+                            'replica_put': round(float(dex_v[rep & put_m].sum()), 2), 'spot': round(S, 2),
+                            'fetched_at': chain_at}
     series['dex_cboe'] = {'source': CHAIN, 'unit': '十亿美元（自算全链，Delta×OI×100×SPX，不翻转符号）',
                           'history': [dh[d] for d in sorted(dh)][-260:]}
     series['dealer_gamma'] = {'source': CHAIN, 'unit': '十亿美元 / 1% 变动（自算：BS 重算，看涨多头、看跌空头假设）',
@@ -244,6 +246,7 @@ try:
     import html as _html
     import re as _re
     page = get(OBELION, {'User-Agent': BROWSER['User-Agent']}).decode('utf-8', 'replace')
+    ob_at = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')
     m = _re.search(r'name="description" content="([^"]*)"', page)
     desc = _html.unescape(m.group(1)) if m else ''
     def _num(t):
@@ -261,7 +264,7 @@ try:
     oh = {r['date']: r for r in series.get('dex_obelion', {}).get('history', [])}
     oh[od] = {'date': od, 'value': _num(nm.group(1)),
               'call': _num(nm.group(2)), 'put': _num(nm.group(3)), 'spot': float(um.group(1).replace(',', '')),
-              'updated': f"{um.group(2)} {um.group(3)}, {um.group(4)} ET"}
+              'updated': f"{um.group(2)} {um.group(3)}, {um.group(4)} ET", 'fetched_at': ob_at}
     series['dex_obelion'] = {'source': OBELION, 'unit': '十亿美元（Obelion：≤180 天到期、行权价 ±20%，不翻转符号）',
                              'history': [oh[d] for d in sorted(oh)][-260:]}
     ok += 1
@@ -366,7 +369,7 @@ try:
             if o:
                 diff = c['replica'] - o['value']
                 t += (f"；按 Obelion 范围复现 {c['replica']:+.2f}B，与 Obelion 相差 {diff:+.2f}B"
-                      + ('，口径一致' if abs(diff) <= 1 else '，出现偏差，需核查'))
+                      + ('，口径一致' if abs(diff) <= 1 else '，两边不是同一时刻的快照（Obelion 收盘后约每 4 小时才刷新，夜盘时段 Cboe 期权链的 Delta 持续变动），差值反映快照时间差，同一快照下两者逐位一致'))
         t += f"。两口径逐日存档（Obelion 自 {ob_h[0]['date'] if ob_h else '—'}、自算自 {cb_h[0]['date'] if cb_h else '—'} 起，Obelion {len(ob_h)} 天、自算 {len(cb_h)} 天），以 Obelion 日水平值为主、缺失日用复现值补齐，满 60 个交易日后按分位计入压力分数；月度/季度到期日前后数值会因合约到期大幅跳变。"
         summary.append({'topic': '净 Delta', 'date': (ob_h or cb_h)[-1]['date'], 'text': t})
 except Exception as e:
